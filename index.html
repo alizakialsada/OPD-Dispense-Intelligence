@@ -1169,9 +1169,33 @@ next=p=>{
  const rawDue=add(anchor,S.days);
  if(rawDue>end)return "";
  return adjustForWeekend(rawDue);
-},
-delta=p=>{const d=next(p);return d?Math.round((pd(d)-pd(iso(S.date)))/86400000):99999};
-const state=p=>{let d=delta(p);return d<0?"overdue":d===0?"today":d===1?"tomorrow":d<=7?"week":"future"},label=s=>({overdue:"Overdue",today:"Today",tomorrow:"Tomorrow",week:"Within 7 days",future:"Future"})[s];
+};
+function recurringDueDates(p){
+ const raw=p?.schedule_dates?.[String(S.days)];
+ if(Array.isArray(raw)&&raw.length){
+  return [...new Set(raw.filter(Boolean).map(adjustForWeekend))].sort();
+ }
+ const fallback=next(p);
+ return fallback?[fallback]:[];
+}
+function scheduledOnDate(p,key){return recurringDueDates(p).includes(key)}
+function nextScheduledDate(p,reference=iso(S.date)){
+ const dates=recurringDueDates(p);
+ return dates.find(d=>d>=reference)||"";
+}
+function preparationDue(p){
+ const key=iso(S.date);
+ return scheduledOnDate(p,key)?key:(nextScheduledDate(p,key)||next(p)||"");
+}
+const delta=p=>{const d=preparationDue(p);return d?Math.round((pd(d)-pd(iso(S.date)))/86400000):99999};
+const state=p=>{
+ const key=iso(S.date);
+ if(scheduledOnDate(p,key))return "today";
+ if(scheduledOnDate(p,add(key,1)))return "tomorrow";
+ for(let i=2;i<=7;i++)if(scheduledOnDate(p,add(key,i)))return "week";
+ const first=recurringDueDates(p)[0]||next(p);
+ return first&&first<key?"overdue":"future";
+},label=s=>({overdue:"Overdue",today:"Today",tomorrow:"Tomorrow",week:"Within 7 days",future:"Future"})[s];
 let toastTimer=null;
 function toast(x,type=""){
  let t=$("#toast");
@@ -3111,7 +3135,7 @@ function updateMotivationBanner(scheduled,dispensed,others,remaining,completion)
  box.classList.remove("hidden");
 }
 
-function renderLiveProgress(){let a=activePatients().filter(p=>next(p)===iso(S.date)),scheduled=a.length,dispensed=a.filter(p=>ast(p.id)==="dispensed").length,others=a.filter(p=>ast(p.id)==="others").length,working=a.filter(p=>ast(p.id)==="in_progress").length,remaining=Math.max(0,scheduled-dispensed-others),completion=scheduled?Math.round((dispensed+others)/scheduled*100):0,dispensedRate=scheduled?Math.round(dispensed/scheduled*100):0;[["liveScheduled",scheduled],["liveDispensed",dispensed],["liveOthers",others],["liveWorking",working],["liveRemaining",remaining],["liveCompletion",completion+"%"],["liveDispensedRate",dispensedRate+"%"]].forEach(([id,v])=>{let el=$("#"+id);if(el)el.textContent=(id==="liveCompletion"||id==="liveDispensedRate")?v:fmt(v)});let done=$("#workComplete");if(done)done.classList.toggle("hidden",scheduled===0||remaining!==0);updateMotivationBanner(scheduled,dispensed,others,remaining,completion)}
+function renderLiveProgress(){let a=activePatients().filter(p=>scheduledOnDate(p,iso(S.date))),scheduled=a.length,dispensed=a.filter(p=>ast(p.id)==="dispensed").length,others=a.filter(p=>ast(p.id)==="others").length,working=a.filter(p=>ast(p.id)==="in_progress").length,remaining=Math.max(0,scheduled-dispensed-others),completion=scheduled?Math.round((dispensed+others)/scheduled*100):0,dispensedRate=scheduled?Math.round(dispensed/scheduled*100):0;[["liveScheduled",scheduled],["liveDispensed",dispensed],["liveOthers",others],["liveWorking",working],["liveRemaining",remaining],["liveCompletion",completion+"%"],["liveDispensedRate",dispensedRate+"%"]].forEach(([id,v])=>{let el=$("#"+id);if(el)el.textContent=(id==="liveCompletion"||id==="liveDispensedRate")?v:fmt(v)});let done=$("#workComplete");if(done)done.classList.toggle("hidden",scheduled===0||remaining!==0);updateMotivationBanner(scheduled,dispensed,others,remaining,completion)}
 function qlist(){
  let m=$("#mode").value,q=$("#qqueue").value.toLowerCase(),sf=$("#qspecialty")?.value||"priority";
  let a=activePatients().filter(p=>(m==="week"?["today","tomorrow","week"].includes(state(p)):state(p)===m)&&(!q||[p.id,p.name,p.drug_text,p.speciality,p.national_id,p.mobile,p.short_national_address,p.full_address].join(" ").toLowerCase().includes(q)));
@@ -3126,7 +3150,7 @@ function qlist(){
    const rank=p=>isVipPatient(p)?0:(isPriorityPatient(p)?1:2);
    const px=rank(x),py=rank(y);
    if(px!==py)return px-py;
-   return String(next(x)).localeCompare(String(next(y)))||String(x.name||"").localeCompare(String(y.name||""));
+   return String(preparationDue(x)).localeCompare(String(preparationDue(y)))||String(x.name||"").localeCompare(String(y.name||""));
   });
  }
  return a;
@@ -3134,7 +3158,7 @@ function qlist(){
 function ast(id){const r=S.a[id]||{};if(r.status==="in_progress"&&!String(r.staff||"").trim())return "waiting";return r.status||"waiting"}function au(id){return S.a[id]?.staff||""}
 function personalDispensedToday(){
  const user=normStaff(S.profile?.username||S.staff);
- return S.p.filter(p=>next(p)===iso(S.date)&&ast(p.id)==="dispensed"&&normStaff(au(p.id))===user).length;
+ return S.p.filter(p=>scheduledOnDate(p,iso(S.date))&&ast(p.id)==="dispensed"&&normStaff(au(p.id))===user).length;
 }
 function motivationalMessage(count){
  const name=S.profile?.display_name||S.profile?.full_name||S.profile?.username||"Pharmacist";
@@ -3162,7 +3186,7 @@ function renderQueue(){
    ${isVipPatient(p)?`<span class="vip-badge">★ VIP PATIENT</span>`:""}
    ${isPriorityPatient(p)?`<span class="priority-badge">★ MY PRIORITY</span>`:""}</div>
    <h4><button style="border:0;background:transparent;color:inherit;padding:0;font-weight:inherit;text-align:left" title="Copy patient name" onclick="copyValue('${encodeURIComponent(p.name||"Unknown")}','Patient name',event)">${p.name||"Unknown"}</button></h4>
-   <div class="patient-last"><span>Last Dispense</span><b>${p.base_last||"—"}</b></div><div class="patient-last"><span>Preparation Due</span><b>${next(p)||"—"}</b></div>
+   <div class="patient-last"><span>Last Dispense</span><b>${p.base_last||"—"}</b></div><div class="patient-last"><span>Preparation Due</span><b>${preparationDue(p)||"—"}</b></div>
    <div class="patient-copy-grid">
     ${patientCopyItem("MRN",p.id)}
     ${patientCopyItem("National ID",getPatientField(p,"national_id"))}
@@ -3214,7 +3238,7 @@ async function finish(id,status){
  if(status==="dispensed")setTimeout(showDispensedEncouragement,120);
 }
 function saveLocal(){localStorage.setItem("dip-a",JSON.stringify(S.a))}
-function renderRegistry(){let q=$("#qreg").value.toLowerCase(),a=S.p.filter(p=>!q||[p.id,p.name,p.drug_text,p.national_id,p.mobile,p.short_national_address,p.full_address].join(" ").toLowerCase().includes(q)),pages=Math.max(1,Math.ceil(a.length/S.size));S.page=Math.min(S.page,pages);let x=a.slice((S.page-1)*S.size,S.page*S.size);$("#rows").innerHTML=x.map(p=>`<tr><td><button style="border:0;background:transparent;color:inherit;padding:0" onclick="copyValue('${encodeURIComponent(p.name||"Unknown")}','Patient name',event)">${p.name||"Unknown"}</button></td><td><button class="copy" onclick="copy('${p.id}',event)">⧉ ${p.id}</button></td><td>${p.meds}</td><td>${p.base_last}</td><td>${next(p)}</td><td>${label(state(p))}</td></tr>`).join("");$("#count").textContent=fmt(a.length)+" patients";$("#pg").textContent=`${S.page}/${pages}`}
+function renderRegistry(){let q=$("#qreg").value.toLowerCase(),a=S.p.filter(p=>!q||[p.id,p.name,p.drug_text,p.national_id,p.mobile,p.short_national_address,p.full_address].join(" ").toLowerCase().includes(q)),pages=Math.max(1,Math.ceil(a.length/S.size));S.page=Math.min(S.page,pages);let x=a.slice((S.page-1)*S.size,S.page*S.size);$("#rows").innerHTML=x.map(p=>`<tr><td><button style="border:0;background:transparent;color:inherit;padding:0" onclick="copyValue('${encodeURIComponent(p.name||"Unknown")}','Patient name',event)">${p.name||"Unknown"}</button></td><td><button class="copy" onclick="copy('${p.id}',event)">⧉ ${p.id}</button></td><td>${p.meds}</td><td>${p.base_last}</td><td>${preparationDue(p)}</td><td>${label(state(p))}</td></tr>`).join("");$("#count").textContent=fmt(a.length)+" patients";$("#pg").textContent=`${S.page}/${pages}`}
 function page(n){S.page=Math.max(1,S.page+n);renderRegistry()}
 
 window.addEventListener("focus",()=>{if(S.user)refreshVisibleQueuePatientMaster(true).catch(console.warn)});
@@ -3226,7 +3250,7 @@ window.openLiveOperations=()=>{
 
   const selectedDate=iso(S.date);
   const activeCases=S.p
-    .filter(p=>next(p)===selectedDate && ast(p.id)==="in_progress")
+    .filter(p=>scheduledOnDate(p,selectedDate) && ast(p.id)==="in_progress")
     .map(p=>{
       const activity=S.a[p.id]||{};
       const staffId=normStaff(activity.staff);
@@ -3498,7 +3522,7 @@ async function ensureDemandLoaded(){
   });
 
   // Keep patient total aligned with the live schedule when available.
-  const liveCount=Array.isArray(S.p)?activePatients().filter(p=>next(p)===key).length:0;
+  const liveCount=Array.isArray(S.p)?activePatients().filter(p=>scheduledOnDate(p,key)).length:0;
   S.demandEligiblePatients=liveCount||ids.size;
 
   S.demandDateLoaded=key;
@@ -3691,7 +3715,7 @@ window.exportQueueExcel=async()=>{
   Date:iso(S.date),MRN:p.id,"Patient Name":p.name||"",
   Status:ast(p.id),Pharmacist:STAFF[au(p.id)]||"",
   Medications:p.drug_text,Specialty:p.speciality||"",
-  "Last Dispense":p.base_last,"Next Eligible":next(p)
+  "Last Dispense":p.base_last,"Next Eligible":preparationDue(p)
  }));
  const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows),"Dispense Queue");
  saveWorkbook(wb,`dispense-queue-${iso(S.date)}.xlsx`);
@@ -3701,7 +3725,7 @@ window.exportRegistryExcel=async()=>{
  const rows=S.p.filter(p=>!q||[p.id,p.name,p.drug_text,p.national_id,p.mobile,p.short_national_address,p.full_address].join(" ").toLowerCase().includes(q)).map(p=>({
   MRN:p.id,"Patient Name":p.name||"",Medications:p.meds,
   "Medication List":p.drug_text,"Last Dispense":p.base_last,
-  "Next Eligible":next(p),Status:label(state(p)),Specialty:p.speciality||""
+  "Next Eligible":preparationDue(p),Status:label(state(p)),Specialty:p.speciality||""
  }));
  const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows),"Patient Registry");
  saveWorkbook(wb,`patient-registry-${iso(S.date)}.xlsx`);
