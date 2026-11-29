@@ -1,6 +1,7 @@
 from pathlib import Path
 from datetime import datetime, timedelta, date
 from collections import defaultdict, Counter
+from itertools import chain
 import csv, json, re, zipfile, unicodedata, xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -185,35 +186,134 @@ def find_col(headers, names):
     return next((lookup[n.lower()] for n in names if n.lower() in lookup), None)
 
 def adjust_weekend(d):
-    """Move preparation dates off the weekend: Friday -> Thursday, Saturday -> Sunday."""
-    if d.weekday() == 4:
+    """Move non-working preparation dates: Friday -> Thursday, Saturday -> Sunday."""
+    if d.weekday() == 4:   # Friday
         return d - timedelta(days=1)
-    if d.weekday() == 5:
+    if d.weekday() == 5:   # Saturday
         return d + timedelta(days=1)
     return d
 
 def recurring_dates(last_iso, end_iso, interval):
-    """Return ONE patient preparation date: latest actual dispense + interval."""
+    """
+    Historical function name retained for compatibility.
+    Returns ONE preparation date only: latest actual dispense + interval.
+    No recurring cycle is generated until a new actual dispense appears in Medica.
+    """
     if not last_iso:
         return []
     try:
         d = date.fromisoformat(last_iso) + timedelta(days=interval)
     except Exception:
         return []
-    return [adjust_weekend(d).isoformat()]
+
+    d = adjust_weekend(d)
+    # Preserve past preparation dates in the calendar after every data refresh.
+    # Overdue cases must remain visible; the interface handles their status.
+    return [d.isoformat()]
+
+def load_previous_patients():
+    """Read the previously generated patient dataset before replacing it."""
+    old = {}
+    meta_path = DATA / "meta.json"
+    if not meta_path.exists():
+        return old
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        for name in meta.get("chunks", []):
+            p = DATA / name
+            if not p.exists():
+                continue
+            rows = json.loads(p.read_text(encoding="utf-8"))
+            for row in rows:
+                pid = clean(row.get("id"))
+                if pid:
+                    old[pid] = row
+    except Exception:
+        return {}
+    return old
+
+def load_previous_demand():
+    """Load the last known medication demand so patients absent from a partial Medica refresh are preserved."""
+    old = {}
+    meta_path = DATA / "demand-meta.json"
+    if not meta_path.exists():
+        return old
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        for rel in meta.get("chunks", []):
+            p = ROOT / rel
+            if not p.exists():
+                continue
+            for row in json.loads(p.read_text(encoding="utf-8")):
+                pid = clean(row.get("id"))
+                if pid:
+                    old[pid] = row
+    except Exception:
+        return {}
+    return old
+
+
+def build_patient_from_demand_row(row):
+    pid = clean(row.get("id"))
+    meds = row.get("items") or []
+    if not pid or not meds:
+        return None
+    valid_last = [clean(m.get("last")) for m in meds if clean(m.get("last"))]
+    if not valid_last:
+        return None
+    dom = max(valid_last)
+    schedules = {}
+    for interval in (15, 20, 21, 25, 30):
+        schedules[str(interval)] = recurring_dates(dom, "", interval)
+    return {
+        "id": pid,
+        "name": clean(row.get("name")),
+        "base_last": dom,
+        "meds": len(meds),
+        "aligned": sum(clean(m.get("last")) == dom for m in meds),
+        "exceptions": sum(clean(m.get("last")) != dom for m in meds),
+        "speciality": clean(row.get("speciality")),
+        "location": "",
+        "national_id": "",
+        "mobile": "",
+        "national_address": "",
+        "drug_text": " | ".join(sorted({clean(m.get("drug")) for m in meds if clean(m.get("drug"))})[:10]),
+        "prescription_end": max((clean(m.get("end")) for m in meds if clean(m.get("end"))), default=""),
+        "latest_order_id": max((clean(m.get("order_id")) for m in meds), default=""),
+        "schedule_dates": schedules,
+    }
+
+
+def patient_compare_signature(p):
+    return {
+        "base_last": p.get("base_last", ""),
+        "latest_order_id": p.get("latest_order_id", ""),
+        "meds": p.get("meds", 0),
+        "speciality": p.get("speciality", ""),
+        "location": p.get("location", ""),
+        "prescription_end": p.get("prescription_end", ""),
+        "drug_text": p.get("drug_text", ""),
+    }
 
 def main():
-    cutoff = date(2026, 6, 4)
+    previous_patients = load_previous_patients()
+    previous_demand = load_previous_demand()
+    cutoff = date(2026, 8, 31)  # New trusted MCC baseline: ignore older historical dispense data
+    # Active scheduling now uses ONLY the new Medica Excel stream.
+    # Historical split CSV parts are intentionally ignored so the old MCC-gap period
+    # cannot repopulate the live calendar.
     xlsx_files = sorted(IN.glob("*.xlsx"))
-    csv_files = sorted(IN.glob("medica-latest-part-*.csv"))
-    files = csv_files + xlsx_files
+    files = xlsx_files
     if not files:
-        raise SystemExit("No Medica .xlsx or medica-latest-part-*.csv report found in incoming/")
+        raise SystemExit("No Medica .xlsx report found in incoming/")
 
     contacts = load_contact_master(DATA / "Patient_Contact_Master.csv")
     nupco_lookup = load_nupco_codes(DATA / "nupco-codes.json")
     unmatched_drugs = set()
     latest = {}; demographics = dict(contacts); raw = valid = 0
+    # Prevent the same Medica row from being counted twice when duplicate Excel
+    # files are present in incoming/.
+    seen_dispense_rows = set()
 
     for f in files:
         rows = read_csv_rows(f) if f.suffix.lower() == ".csv" else read_xlsx_rows(f)
@@ -225,7 +325,7 @@ def main():
         if not cols["id"] or not cols["drug"] or not cols["disp"]:
             raise ValueError(f"{f.name}: missing required columns")
 
-        for row in [first, *rows]:
+        for row in chain([first], rows):
             raw += 1
             status = clean(row.get(cols["dispense_status"])) if cols.get("dispense_status") else ""
             if status and status.casefold() not in {"dispensed", "صرف", "تم الصرف"}:
@@ -268,8 +368,23 @@ def main():
                 if rec[k] and not demo.get(k):
                     demo[k] = rec[k]
 
-            # Same order may contain repeated rows. Order ID prevents duplicate counting.
+            # Exact duplicate protection across repeated Medica files.
+            # Include quantity in the source-row identity so truly separate rows within
+            # the same order can still be retained, but an identical uploaded copy is ignored.
             identity = rec["order_id"] or rec["last"]
+            source_row_key = (
+                pid,
+                drug.casefold(),
+                identity,
+                rec["last"],
+                rec.get("prescription_no", ""),
+                rec.get("location", ""),
+                float(qty or 0),
+            )
+            if source_row_key in seen_dispense_rows:
+                continue
+            seen_dispense_rows.add(source_row_key)
+
             same = (pid, drug.casefold(), identity)
             if same in latest:
                 latest[same]["qty"] += qty
@@ -290,15 +405,13 @@ def main():
 
     patients = []; demand = []
     for pid, meds in by.items():
-        counts = Counter(m["last"] for m in meds)
-        top = max(counts.values())
-        dom = max(d for d, c in counts.items() if c == top)
         p = max(meds, key=lambda x: (x["last"], x.get("order_id", "")))
+        dom = p["last"]
         demo = demographics.get(pid, {})
         patient = {
             "id": pid,
             "name": demo.get("name") or p["name"],
-            "base_last": p["last"],
+            "base_last": dom,
             "meds": len(meds),
             "aligned": sum(m["last"] == dom for m in meds),
             "exceptions": sum(m["last"] != dom for m in meds),
@@ -313,16 +426,36 @@ def main():
         }
         schedules = {}
         for interval in (15, 20, 21, 25, 30):
-            schedules[str(interval)] = recurring_dates(patient["base_last"], patient["prescription_end"], interval)
+            schedules[str(interval)] = recurring_dates(patient["base_last"], "", interval)
         patient["schedule_dates"] = schedules
         patients.append(patient)
         demand.append({
-            "id": pid, "name": patient["name"], "speciality": patient["speciality"], "base_last": patient["base_last"], "prescription_end": patient["prescription_end"],
+            "id": pid, "name": patient["name"], "speciality": patient["speciality"], "base_last": patient["base_last"],
             "items": [{
                 "drug": m["drug"], "nupco_code": m.get("nupco_code", ""), "qty": m["qty"], "last": m["last"],
                 "end": m.get("rx_end", ""), "order_id": m.get("order_id", "")
             } for m in meds]
         })
+
+    # IMPORTANT: Medica refresh files can be partial. Never remove an existing patient
+    # simply because that patient did not appear in today's refresh. Current Medica data
+    # wins for patients it contains; all other patients keep their last known demand.
+    current_ids_from_medica = {x["id"] for x in demand}
+    for pid, old_row in previous_demand.items():
+        if pid in current_ids_from_medica:
+            continue
+        old_patient = previous_patients.get(pid) or build_patient_from_demand_row(old_row)
+        if not old_patient:
+            continue
+        # Recompute schedules so the newly selected 21-day interval is available.
+        rebuilt = build_patient_from_demand_row(old_row)
+        if rebuilt:
+            for k in ("name", "speciality", "location", "national_id", "mobile", "national_address"):
+                if old_patient.get(k):
+                    rebuilt[k] = old_patient.get(k)
+            old_patient = rebuilt
+        patients.append(old_patient)
+        demand.append(old_row)
 
     patients.sort(key=lambda x: (x["base_last"], x["name"], x["id"]))
     for old in DATA.glob("patients-*.json"): old.unlink()
@@ -347,8 +480,7 @@ def main():
         cal = defaultdict(lambda: {"patients": set(), "medications": set(), "quantity": 0.0})
         day = defaultdict(lambda: defaultdict(lambda: {"patients": set(), "quantity": 0.0, "patientRows": []}))
         for x in demand:
-            eligible_dates = recurring_dates(x.get("base_last", ""), x.get("prescription_end", ""), interval)
-            for eligible in eligible_dates:
+            for eligible in recurring_dates(x.get("base_last", ""), "", interval):
                 cal[eligible]["patients"].add(x["id"])
                 for item in x["items"]:
                     drug = item["drug"]; nupco_code = item.get("nupco_code", ""); qty = float(item.get("qty") or 0)
@@ -368,6 +500,19 @@ def main():
             didx[d] = f"data/precomputed/{interval}/{fn}"
         (pre / "demand-index.json").write_text(json.dumps(didx, separators=(",", ":")), encoding="utf-8")
 
+    current_by_id = {p["id"]: p for p in patients}
+    previous_ids = set(previous_patients)
+    current_ids = set(current_by_id)
+    new_ids = sorted(current_ids - previous_ids)
+    removed_ids = sorted(previous_ids - current_ids)
+    common_ids = current_ids & previous_ids
+    updated_existing = sum(
+        patient_compare_signature(previous_patients[pid]) != patient_compare_signature(current_by_id[pid])
+        for pid in common_ids
+    )
+    latest_dispense_date = max((p.get("base_last", "") for p in patients), default="")
+    schedulable_21 = sum(1 for p in patients if p.get("schedule_dates", {}).get("21"))
+
     unmatched_path = DATA / "unmatched-nupco-medications.json"
     unmatched_path.write_text(json.dumps(sorted(unmatched_drugs), ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -384,6 +529,13 @@ def main():
         "single_cycle_from_latest_actual_dispense": True,
         "weekend_rule": "Friday -> Thursday; Saturday -> Sunday",
         "dispense_cutoff": cutoff.isoformat(),
+        "previous_unique_patients": len(previous_patients),
+        "new_patients_added": len(new_ids),
+        "new_patient_ids": new_ids[:100],
+        "existing_patients_updated": updated_existing,
+        "patients_removed_since_previous_update": len(removed_ids),
+        "currently_schedulable_patients_21": schedulable_21,
+        "latest_dispense_date": latest_dispense_date,
     }
     (DATA / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(json.dumps(meta, indent=2))
