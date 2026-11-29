@@ -21,6 +21,11 @@ permissions:
   pages: write
   id-token: write
 
+# Keep data-refresh runs serialized so two jobs do not push generated data at the same time.
+concurrency:
+  group: dispense-data-main
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -90,7 +95,12 @@ jobs:
 
           if ! git diff --cached --quiet; then
             git commit -m "Refresh dispense data (21-day verified)"
-            git push
+
+            # The remote may have moved while this workflow was building.
+            # Rebase our generated-data commit on the latest main, then push.
+            git fetch origin main
+            git rebase origin/main
+            git push origin HEAD:main
           else
             echo "No generated data changes to commit."
           fi
