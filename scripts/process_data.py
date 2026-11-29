@@ -236,6 +236,62 @@ def load_previous_patients():
         return {}
     return old
 
+def load_previous_demand():
+    """Load the last known medication demand so patients absent from a partial Medica refresh are preserved."""
+    old = {}
+    meta_path = DATA / "demand-meta.json"
+    if not meta_path.exists():
+        return old
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        for rel in meta.get("chunks", []):
+            p = ROOT / rel
+            if not p.exists():
+                continue
+            for row in json.loads(p.read_text(encoding="utf-8")):
+                pid = clean(row.get("id"))
+                if pid:
+                    old[pid] = row
+    except Exception:
+        return {}
+    return old
+
+
+def build_patient_from_demand_row(row):
+    pid = clean(row.get("id"))
+    meds = row.get("items") or []
+    if not pid or not meds:
+        return None
+    counts = Counter(clean(m.get("last")) for m in meds if clean(m.get("last")))
+    if not counts:
+        return None
+    top = max(counts.values())
+    dom = max(d for d, c in counts.items() if c == top)
+    schedules = {}
+    for interval in (15, 20, 21, 25, 30):
+        dates = set()
+        for m in meds:
+            dates.update(recurring_dates(clean(m.get("last")), clean(m.get("end")), interval))
+        schedules[str(interval)] = sorted(dates)
+    return {
+        "id": pid,
+        "name": clean(row.get("name")),
+        "base_last": dom,
+        "meds": len(meds),
+        "aligned": sum(clean(m.get("last")) == dom for m in meds),
+        "exceptions": sum(clean(m.get("last")) != dom for m in meds),
+        "speciality": clean(row.get("speciality")),
+        "location": "",
+        "national_id": "",
+        "mobile": "",
+        "national_address": "",
+        "drug_text": " | ".join(sorted({clean(m.get("drug")) for m in meds if clean(m.get("drug"))})[:10]),
+        "prescription_end": max((clean(m.get("end")) for m in meds if clean(m.get("end"))), default=""),
+        "latest_order_id": max((clean(m.get("order_id")) for m in meds), default=""),
+        "schedule_dates": schedules,
+    }
+
+
 def patient_compare_signature(p):
     return {
         "base_last": p.get("base_last", ""),
@@ -249,6 +305,7 @@ def patient_compare_signature(p):
 
 def main():
     previous_patients = load_previous_patients()
+    previous_demand = load_previous_demand()
     cutoff = date(2026, 8, 31)  # New trusted MCC baseline: ignore older historical dispense data
     # Active scheduling now uses ONLY the new Medica Excel stream.
     # Historical split CSV parts are intentionally ignored so the old MCC-gap period
@@ -392,6 +449,26 @@ def main():
                 "end": m.get("rx_end", ""), "order_id": m.get("order_id", "")
             } for m in meds]
         })
+
+    # IMPORTANT: Medica refresh files can be partial. Never remove an existing patient
+    # simply because that patient did not appear in today's refresh. Current Medica data
+    # wins for patients it contains; all other patients keep their last known demand.
+    current_ids_from_medica = {x["id"] for x in demand}
+    for pid, old_row in previous_demand.items():
+        if pid in current_ids_from_medica:
+            continue
+        old_patient = previous_patients.get(pid) or build_patient_from_demand_row(old_row)
+        if not old_patient:
+            continue
+        # Recompute schedules so the newly selected 21-day interval is available.
+        rebuilt = build_patient_from_demand_row(old_row)
+        if rebuilt:
+            for k in ("name", "speciality", "location", "national_id", "mobile", "national_address"):
+                if old_patient.get(k):
+                    rebuilt[k] = old_patient.get(k)
+            old_patient = rebuilt
+        patients.append(old_patient)
+        demand.append(old_row)
 
     patients.sort(key=lambda x: (x["base_last"], x["name"], x["id"]))
     for old in DATA.glob("patients-*.json"): old.unlink()
