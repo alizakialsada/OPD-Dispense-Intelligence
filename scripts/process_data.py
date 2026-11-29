@@ -2,7 +2,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, date
 from collections import defaultdict, Counter
 from itertools import chain
-import csv, json, re, zipfile, unicodedata, xml.etree.ElementTree as ET
+import csv, json, re, zipfile, gzip, unicodedata, xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 IN = ROOT / "incoming"
@@ -253,6 +253,19 @@ def load_previous_demand():
     return old
 
 
+
+
+def load_clean_master_seed(path):
+    """Load the known-clean Nov 17 patient demand snapshot used only to recover from a polluted previous master."""
+    if not path.exists():
+        return {}
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            rows = json.load(fh)
+        return {clean(row.get("id")): row for row in rows if clean(row.get("id"))}
+    except Exception:
+        return {}
+
 def build_patient_from_demand_row(row):
     pid = clean(row.get("id"))
     meds = row.get("items") or []
@@ -298,6 +311,19 @@ def patient_compare_signature(p):
 def main():
     previous_patients = load_previous_patients()
     previous_demand = load_previous_demand()
+    # One-time self-healing: an earlier build polluted the persistent master with
+    # historical patients. If that oversized master is detected, reset to the
+    # known-clean Nov 17 snapshot (15,242 patients) before applying the current
+    # Medica Excel refresh. Subsequent clean builds stay below this threshold and
+    # continue from the newly generated master normally.
+    clean_seed = load_clean_master_seed(DATA / "clean-master-seed.json.gz")
+    if len(previous_demand) > 17000 and clean_seed:
+        previous_demand = clean_seed
+        previous_patients = {
+            pid: build_patient_from_demand_row(row)
+            for pid, row in clean_seed.items()
+        }
+        previous_patients = {pid: p for pid, p in previous_patients.items() if p}
     cutoff = date(2026, 8, 31)  # New trusted MCC baseline: ignore older historical dispense data
     # Active scheduling now uses ONLY the new Medica Excel stream.
     # Historical split CSV parts are intentionally ignored so the old MCC-gap period
