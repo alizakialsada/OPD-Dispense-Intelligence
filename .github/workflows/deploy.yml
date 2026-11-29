@@ -9,34 +9,97 @@ on:
       - "data/nupco-codes.json"
       - "index.html"
       - "supabase-config.js"
+      - ".github/workflows/deploy.yml"
 
   workflow_dispatch:
 
   schedule:
     - cron: "17 * * * *"
+
 permissions:
   contents: write
   pages: write
   id-token: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with: {python-version: "3.11"}
+
       - run: pip install -r requirements.txt
-      - run: python scripts/process_data.py
-      - name: Commit refreshed data
+
+      - name: Build Dispense data
+        run: python scripts/process_data.py
+
+      - name: Verify 21-day prepared data
+        shell: bash
         run: |
+          set -euo pipefail
+          test -s data/precomputed/21/calendar.json
+          test -s data/precomputed/21/demand-index.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          cal_path = Path("data/precomputed/21/calendar.json")
+          idx_path = Path("data/precomputed/21/demand-index.json")
+          cal = json.loads(cal_path.read_text(encoding="utf-8"))
+          idx = json.loads(idx_path.read_text(encoding="utf-8"))
+
+          if not isinstance(cal, dict) or not cal:
+              raise SystemExit("21-day calendar.json is empty or invalid")
+          if not isinstance(idx, dict) or not idx:
+              raise SystemExit("21-day demand-index.json is empty or invalid")
+
+          bad = []
+          for day, x in cal.items():
+              if not isinstance(x, dict):
+                  bad.append(day)
+                  continue
+              patients = int(x.get("patients") or 0)
+              qty = float(x.get("quantity") or 0)
+              # Qty without any patients means inconsistent prepared data.
+              if qty > 0 and patients <= 0:
+                  bad.append(day)
+
+          if bad:
+              raise SystemExit(
+                  "Invalid 21-day calendar: quantity exists with zero patients on "
+                  + ", ".join(bad[:20])
+              )
+
+          print(f"21-day verification OK: {len(cal)} calendar dates, {len(idx)} demand dates")
+          PY
+
+      - name: Commit refreshed data
+        shell: bash
+        run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Stage all generated data, with the active 21-day set explicitly included.
           git add data/
-          git diff --cached --quiet || git commit -m "Refresh dispense data"
-          git push
+          git add -f data/precomputed/21/calendar.json
+          git add -f data/precomputed/21/demand-index.json
+          git add -f data/precomputed/21/demand-*.json || true
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh dispense data (21-day verified)"
+            git push
+          else
+            echo "No generated data changes to commit."
+          fi
+
       - uses: actions/configure-pages@v5
+
       - uses: actions/upload-pages-artifact@v3
         with: {path: "."}
+
   deploy:
     needs: build
     runs-on: ubuntu-latest
