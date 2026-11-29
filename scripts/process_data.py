@@ -184,20 +184,23 @@ def find_col(headers, names):
     lookup = {clean(h).lower(): h for h in headers}
     return next((lookup[n.lower()] for n in names if n.lower() in lookup), None)
 
+def adjust_weekend(d):
+    """Move preparation dates off the weekend: Friday -> Thursday, Saturday -> Sunday."""
+    if d.weekday() == 4:
+        return d - timedelta(days=1)
+    if d.weekday() == 5:
+        return d + timedelta(days=1)
+    return d
+
 def recurring_dates(last_iso, end_iso, interval):
-    if not last_iso or not end_iso: return []
+    """Return ONE patient preparation date: latest actual dispense + interval."""
+    if not last_iso:
+        return []
     try:
-        d=date.fromisoformat(last_iso)+timedelta(days=interval)
-        end=date.fromisoformat(end_iso)
+        d = date.fromisoformat(last_iso) + timedelta(days=interval)
     except Exception:
         return []
-    out=[]
-    # Keep current/upcoming preparation dates; every new cycle repeats by the selected preparation interval.
-    floor=date.today()-timedelta(days=1)
-    while d <= end:
-        if d >= floor: out.append(d.isoformat())
-        d += timedelta(days=interval)
-    return out
+    return [adjust_weekend(d).isoformat()]
 
 def main():
     cutoff = date(2026, 6, 4)
@@ -295,7 +298,7 @@ def main():
         patient = {
             "id": pid,
             "name": demo.get("name") or p["name"],
-            "base_last": dom,
+            "base_last": p["last"],
             "meds": len(meds),
             "aligned": sum(m["last"] == dom for m in meds),
             "exceptions": sum(m["last"] != dom for m in meds),
@@ -310,14 +313,11 @@ def main():
         }
         schedules = {}
         for interval in (15, 20, 21, 25, 30):
-            dates = set()
-            for m in meds:
-                dates.update(recurring_dates(m["last"], m.get("rx_end") or "", interval))
-            schedules[str(interval)] = sorted(dates)
+            schedules[str(interval)] = recurring_dates(patient["base_last"], patient["prescription_end"], interval)
         patient["schedule_dates"] = schedules
         patients.append(patient)
         demand.append({
-            "id": pid, "name": patient["name"], "speciality": patient["speciality"], "base_last": dom,
+            "id": pid, "name": patient["name"], "speciality": patient["speciality"], "base_last": patient["base_last"], "prescription_end": patient["prescription_end"],
             "items": [{
                 "drug": m["drug"], "nupco_code": m.get("nupco_code", ""), "qty": m["qty"], "last": m["last"],
                 "end": m.get("rx_end", ""), "order_id": m.get("order_id", "")
@@ -347,10 +347,12 @@ def main():
         cal = defaultdict(lambda: {"patients": set(), "medications": set(), "quantity": 0.0})
         day = defaultdict(lambda: defaultdict(lambda: {"patients": set(), "quantity": 0.0, "patientRows": []}))
         for x in demand:
-            for item in x["items"]:
-                for eligible in recurring_dates(item["last"], item.get("end") or "", interval):
+            eligible_dates = recurring_dates(x.get("base_last", ""), x.get("prescription_end", ""), interval)
+            for eligible in eligible_dates:
+                cal[eligible]["patients"].add(x["id"])
+                for item in x["items"]:
                     drug = item["drug"]; nupco_code = item.get("nupco_code", ""); qty = float(item.get("qty") or 0)
-                    cal[eligible]["patients"].add(x["id"]); cal[eligible]["medications"].add(drug); cal[eligible]["quantity"] += qty
+                    cal[eligible]["medications"].add(drug); cal[eligible]["quantity"] += qty
                     r = day[eligible][drug]; r["nupco_code"] = nupco_code; r["patients"].add(x["id"]); r["quantity"] += qty
                     r["patientRows"].append({"mrn": x["id"], "name": x["name"], "speciality": x["speciality"], "qty": qty})
         (pre / "calendar.json").write_text(json.dumps({k: {"patients": len(v["patients"]), "medications": len(v["medications"]), "quantity": round(v["quantity"], 2)} for k, v in sorted(cal.items())}, separators=(",", ":")), encoding="utf-8")
@@ -378,8 +380,9 @@ def main():
         "contacts_loaded": len(contacts),
         "nupco_aliases_loaded": len(nupco_lookup),
         "unmatched_nupco_medications": len(unmatched_drugs),
-        "chunks": chunks, "default_interval": 20,
-        "recurring_until_prescription_end": True,
+        "chunks": chunks, "default_interval": 21,
+        "single_cycle_from_latest_actual_dispense": True,
+        "weekend_rule": "Friday -> Thursday; Saturday -> Sunday",
         "dispense_cutoff": cutoff.isoformat(),
     }
     (DATA / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
