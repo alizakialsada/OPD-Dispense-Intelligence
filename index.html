@@ -2151,10 +2151,18 @@ function isVipPatient(pOrMrn){
 async function loadVipPatients(){
  if(!S.sb||!S.user)return;
  try{
-  const {data,error}=await S.sb.from("vip_patient_details")
-   .select("mrn,patient_name,note,active,national_id,mobile,mobile_override,master_mobile,short_national_address,full_address")
-   .eq("active",true);
-  if(error)throw error;
+  const data=[];
+  const pageSize=1000;
+  for(let from=0;;from+=pageSize){
+   const {data:page,error}=await S.sb.from("vip_patient_details")
+    .select("mrn,patient_name,note,active,national_id,mobile,mobile_override,master_mobile,short_national_address,full_address")
+    .eq("active",true)
+    .order("mrn",{ascending:true})
+    .range(from,from+pageSize-1);
+   if(error)throw error;
+   data.push(...(page||[]));
+   if(!page||page.length<pageSize)break;
+  }
   S.vipPatients={};
   (data||[]).forEach(r=>{
    const mrn=String(r.mrn||"").trim();
@@ -2207,8 +2215,18 @@ async function loadVipAdmin(force=false){
  if(S.vipAdminLoaded&&!force){renderVipAdmin();return}
  const status=$("#vipAdminStatus");if(status)status.textContent="Loading VIP records…";
  try{
-  const {data,error}=await S.sb.from("vip_patients").select("mrn,patient_name,note,active,mobile_override,created_at,updated_at").order("patient_name",{ascending:true});
-  if(error)throw error;
+  const data=[];
+  const pageSize=1000;
+  for(let from=0;;from+=pageSize){
+   const {data:page,error}=await S.sb.from("vip_patients")
+    .select("mrn,patient_name,note,active,mobile_override,created_at,updated_at")
+    .order("patient_name",{ascending:true})
+    .order("mrn",{ascending:true})
+    .range(from,from+pageSize-1);
+   if(error)throw error;
+   data.push(...(page||[]));
+   if(!page||page.length<pageSize)break;
+  }
   S.vipAdminRows=data||[];S.vipAdminLoaded=true;renderVipAdmin();
  }catch(e){console.error("VIP admin load failed",e);if(status)status.textContent="VIP editor needs the one-time Supabase migration for mobile_override."}
 }
